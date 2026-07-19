@@ -5,6 +5,7 @@ import GoogleAPIClientForREST
 /// Navigation controller to present the File Viewer and Google-Drive picker UI.
 /// Updated for GoogleSignIn v7+ (no more `GIDSignInDelegate`).
 @objcMembers public class HSDrivePicker: UINavigationController {
+    public private(set) var lastPickWasCancelled = false
 
     // MARK: – Public API
 
@@ -12,9 +13,63 @@ import GoogleAPIClientForREST
     /// The completion returns the authorised manager and the file the user picked.
     public func pick(from presenter: UIViewController?,
                      withCompletion completion: @escaping (_ manager: HSDriveManager?, _ file: GTLRDrive_File?) -> Void) {
+        lastPickWasCancelled = false
+
+        guard let presenter else {
+            completion(nil, nil)
+            return
+        }
+
         viewer?.completion = completion
         viewer?.shouldSignInOnAppear = true
-        presenter?.present(self, animated: true)
+        presenter.present(self, animated: true)
+    }
+
+    /// Like pick(from:withCompletion:) but shows a Select button so the user can check
+    /// multiple files; single taps still return one file via the same completion.
+    public func pickMultiple(from presenter: UIViewController?,
+                             withCompletion completion: @escaping (_ manager: HSDriveManager?, _ files: [GTLRDrive_File]) -> Void) {
+        lastPickWasCancelled = false
+
+        guard let presenter else {
+            completion(nil, [])
+            return
+        }
+
+        viewer?.allowsMultipleSelection = true
+        viewer?.multiCompletion = completion
+        viewer?.completion = { manager, file in
+            if let file {
+                completion(manager, [file])
+            } else {
+                completion(manager, [])
+            }
+        }
+        viewer?.shouldSignInOnAppear = true
+        // Enter selection mode immediately — caller opted into batch, no reason to make them tap Select.
+        viewer?.shouldBeginSelectionOnAppear = true
+        presenter.present(self, animated: true)
+    }
+
+    /// Switch an already-presented picker into multiselect mode and enter selection immediately.
+    /// Call this from a paywall gate's onGranted block.
+    public func enableMultipleSelection(
+        withCompletion completion: @escaping (_ manager: HSDriveManager?, _ files: [GTLRDrive_File]) -> Void
+    ) {
+        viewer?.multiCompletion = completion
+        viewer?.completion = { manager, file in
+            if let file { completion(manager, [file]) } else { completion(manager, []) }
+        }
+        viewer?.allowsMultipleSelection = true
+        viewer?.beginSelection()
+    }
+
+    /// Set this before (or after) calling pick(from:) to inject a paywall gate block into the
+    /// picker's "Multiselect" nav button. The block is responsible for running the gate and
+    /// calling enableMultipleSelection(withCompletion:) if access is granted.
+    public var multiselectGateBlock: (() -> Void)? {
+        get { viewer?.multiselectGateBlock }
+        set { viewer?.multiselectGateBlock = newValue }
     }
 
     /// Handle OAuth callback URLs in AppDelegate:

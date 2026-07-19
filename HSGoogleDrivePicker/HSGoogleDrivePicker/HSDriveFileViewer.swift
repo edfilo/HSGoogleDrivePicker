@@ -13,11 +13,23 @@ import GoogleAPIClientForREST
 import AsyncImageView
 
 public typealias GDriveFileViewerCompletionBlock = (HSDriveManager?, GTLRDrive_File?) -> Void
+public typealias GDriveFileViewerMultiCompletionBlock = (HSDriveManager?, [GTLRDrive_File]) -> Void
 
 /// Table View and controls to view files
-open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableViewDelegate {
+open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableViewDelegate, UISearchBarDelegate {
     //* completion called when file viewer is closed *
     open var completion: GDriveFileViewerCompletionBlock?
+
+    //* when set, a Select button lets the user check multiple files; called with all checked files *
+    open var multiCompletion: GDriveFileViewerMultiCompletionBlock?
+    @objc open var allowsMultipleSelection = false
+    /// When true, the viewer enters selection mode as soon as it appears (used for gated batch entry).
+    @objc open var shouldBeginSelectionOnAppear = false
+    /// When set and allowsMultipleSelection is false, shows a "Multiselect" nav button that calls
+    /// this block instead of entering selection directly (use for paywall gating).
+    @objc open var multiselectGateBlock: (() -> Void)?
+    private var selectionMode = false
+    private var selectedFiles: [String: GTLRDrive_File] = [:]
     
     //* Initialise the viewer with your id & API secret *
     
@@ -28,12 +40,27 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
     private var manager: HSDriveManager = HSDriveManager()
     private var table: UITableView!
     private var toolbar: UIToolbar?
+    private var searchBar: UISearchBar!
     private var fileList: GTLRDrive_FileList?
     
     private var upItem: UIBarButtonItem?
     private var segmentedControlButtonItem: UIBarButtonItem!
     private var folderTrail: [String] = []
     private var showShared = false
+    private var visibleFiles: [GTLRDrive_File] {
+        guard let files = fileList?.files else {
+            return []
+        }
+
+        let term = searchBar?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !term.isEmpty else {
+            return files
+        }
+
+        return files.filter { file in
+            file.name?.localizedCaseInsensitiveContains(term) == true
+        }
+    }
     
     private lazy var blankImage: UIImage? = {
         UIGraphicsBeginImageContext(CGSize(width: 40, height: 40))
@@ -81,6 +108,17 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
         toolbar.translatesAutoresizingMaskIntoConstraints = false
         self.toolbar = toolbar
         view.addSubview(toolbar)
+
+        let searchBar = UISearchBar()
+        searchBar.translatesAutoresizingMaskIntoConstraints = false
+        searchBar.delegate = self
+        searchBar.placeholder = "Filter files"
+        searchBar.searchBarStyle = .minimal
+        searchBar.autocapitalizationType = .none
+        searchBar.autocorrectionType = .no
+        searchBar.returnKeyType = .done
+        self.searchBar = searchBar
+        view.addSubview(searchBar)
         
         let tableView = UITableView(frame: view.bounds, style: .plain)
         tableView.translatesAutoresizingMaskIntoConstraints = false
@@ -93,19 +131,24 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
         
         view.addSubview(tableView)
         table = tableView
-        
-        let views:[String : Any] = [
-                     "toolbar" : toolbar,
-                     "tableView" : tableView
-                     ]
-        
-        view.addConstraints(NSLayoutConstraint.constraints(withVisualFormat: "|[toolbar]|", options: .directionLeftToRight, metrics: nil, views: views))
 
+        let guide = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            toolbar.topAnchor.constraint(equalTo: guide.topAnchor),
+            toolbar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            toolbar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            toolbar.heightAnchor.constraint(equalToConstant: 44.0),
 
-        view.addConstraints(NSLayoutConstraint.constraints(withVisualFormat: "|[tableView]|", options: .directionLeftToRight, metrics: nil, views: views))
+            searchBar.topAnchor.constraint(equalTo: toolbar.bottomAnchor),
+            searchBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            searchBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            searchBar.heightAnchor.constraint(equalToConstant: 48.0),
 
-
-        view.addConstraints(NSLayoutConstraint.constraints(withVisualFormat: "V:|[toolbar(44)][tableView]|", options: .directionLeftToRight, metrics: nil, views: views))
+            tableView.topAnchor.constraint(equalTo: searchBar.bottomAnchor),
+            tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
 
         
         NotificationCenter.default.addObserver(self, selector: #selector(authFailed), name:  HSGoogleSignInNotifications.signInFailed, object: nil)
@@ -125,29 +168,44 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
     override open func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)        // keep super
 
-        // ---- are we already authorised? ----
-        if HSGoogleSignInBridge.authorizer != nil {
-            // first (or subsequent) appearance after a successful sign-in
+        let hasDriveAuthorizer = (HSGoogleSignInBridge.authorizer != nil) && HSGoogleSignInBridge.hasDriveAccess
+
+        // ---- are we already authorised for Drive? ----
+        if hasDriveAuthorizer {
             getFiles()
-
         } else if shouldSignInOnAppear {
-            // only try once per presentation
             shouldSignInOnAppear = false
-
-            // launch the Google sheet
             _ = HSGoogleSignInBridge.shared.signIn(from: self) { [weak self] user, error in
-                if user != nil {
-                    self?.getFiles()         // authorised → fetch Drive files
-                } else {
-                    // optional: show an alert or fallback UI
+                guard let self else { return }
+                if user != nil && HSGoogleSignInBridge.hasDriveAccess {
+                    self.getFiles()
+                    // Post-signin, honor batch entry: caller opted into multiselect before present.
+                    // Do NOT clear shouldBeginSelectionOnAppear here — let the invariant below
+                    // catch it too, in case viewDidAppear fires again post-auth.
+                    if self.allowsMultipleSelection && !self.selectionMode {
+                        self.beginSelection()
+                    }
+                } else if error != nil {
+                    self.output?.text = error?.localizedDescription
                 }
-                self?.updateRightButton()    // refresh UI either way
+                self.updateRightButton()
             }
-            return                           // avoid calling updateRightButton twice
+            return
         }
 
         // no sign-in needed; just refresh the bar button
         updateRightButton()
+
+        // Invariant: if the caller opted into multiselect (allowsMultipleSelection=true)
+        // and we're not already in selection mode, enter it. This survives OAuth round-trips
+        // where viewDidAppear may fire multiple times and the flag can get out of sync.
+        if allowsMultipleSelection && !selectionMode {
+            shouldBeginSelectionOnAppear = false
+            beginSelection()
+        } else if shouldBeginSelectionOnAppear {
+            shouldBeginSelectionOnAppear = false
+            beginSelection()
+        }
     }
     
     override open func viewWillDisappear(_ animated: Bool) {
@@ -160,10 +218,65 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
     }
     
     func updateRightButton() {
+        if selectionMode {
+            let load = UIBarButtonItem(title: "Load", style: .done, target: self, action: #selector(finishSelection))
+            load.tintColor = .systemBlue
+            navigationItem.rightBarButtonItems = [load]
+            // no cancel-to-exit-multiselect
+            navigationItem.leftBarButtonItem = nil
+            return
+        }
+
+        // Single-select: only sign-out on right. Multiselect entry lives on the
+        // app's "Import Multiple Files" green button, not in the picker nav bar.
         let signOutButton = UIBarButtonItem(title: manager.signOutLabel, style: .plain, target: self, action: #selector(signOut))
-        
-        navigationItem.rightBarButtonItem = signOutButton
-        
+        navigationItem.rightBarButtonItems = [signOutButton]
+        navigationItem.leftBarButtonItem = UIBarButtonItem(barButtonSystemItem: .cancel, target: self, action: #selector(cancel(_:)))
+    }
+
+    @objc public func beginSelection() {
+        selectionMode = true
+        selectedFiles = [:]
+        table?.reloadData()
+        updateRightButton()
+        updateButtons()
+    }
+
+    @objc func triggerMultiselectGate() {
+        multiselectGateBlock?()
+    }
+
+    @objc func exitSelection() {
+        selectionMode = false
+        selectedFiles = [:]
+        table?.reloadData()
+        updateRightButton()
+    }
+
+    @objc func finishSelection() {
+        let files = selectedFiles.values.sorted { ($0.name ?? "") < ($1.name ?? "") }
+        if files.isEmpty {
+            exitSelection()
+            return
+        }
+        if files.count > 20 {
+            let ac = UIAlertController(
+                title: "Load Many Files?",
+                message: "You've selected \(files.count) files. They'll each land on the next empty pad.",
+                preferredStyle: .alert)
+            ac.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            ac.addAction(UIAlertAction(title: "Load", style: .default) { [weak self] _ in
+                guard let self else { return }
+                self.dismiss(animated: true) {
+                    self.multiCompletion?(self.manager, files)
+                }
+            })
+            present(ac, animated: true)
+            return
+        }
+        dismiss(animated: true) {
+            self.multiCompletion?(self.manager, files)
+        }
     }
     
     @objc func signOut() {
@@ -205,6 +318,15 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
             if error != nil {
                 let message = "Error: \(error?.localizedDescription ?? "")"
                 self.output?.text = message
+
+                let lowercased = error?.localizedDescription.lowercased() ?? ""
+                let needsAuthRefresh = lowercased.contains("authentication needs to be updated")
+                    || lowercased.contains("unauthorized")
+                    || lowercased.contains("invalid credentials")
+
+                if needsAuthRefresh {
+                    self.shouldSignInOnAppear = true
+                }
             } else {
                 if let list = fileList as? GTLRDrive_FileList {
                     self.fileList = list
@@ -224,8 +346,12 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
         
         
         if let fileList = fileList, let files = fileList.files {
+            let filteredFiles = visibleFiles
             if files.count == 0 {
-                output?.text = "Folder is empty"
+                output?.text = searchBar.text?.isEmpty == false ? "No matching files" : "Folder is empty"
+                table?.isHidden = true
+            } else if filteredFiles.count == 0 {
+                output?.text = "No matching files"
                 table?.isHidden = true
             } else {
                 table?.isHidden = false
@@ -263,11 +389,48 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
     func updateButtons() {
         let flex = UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil)
         
+        if selectionMode {
+            let selectAll = makeBluePill(title: "Select All", action: #selector(selectAllBatch))
+            let deselectAll = makeBluePill(title: "Deselect All", action: #selector(deselectAllBatch))
+            let flexL = UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil)
+            let flexM = UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil)
+            let flexR = UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil)
+            toolbar?.setItems([flexL, selectAll, flexM, deselectAll, flexR], animated: true)
+            return
+        }
+
         if folderTrail.count > 1 && !showShared {
             toolbar?.setItems([upItem, flex, segmentedControlButtonItem].compactMap { $0 }, animated: true)
         } else {
             toolbar?.setItems([flex, segmentedControlButtonItem], animated: true)
         }
+    }
+
+    private func makeBluePill(title: String, action: Selector) -> UIBarButtonItem {
+        let btn = UIButton(type: .system)
+        btn.backgroundColor = .systemBlue
+        btn.setTitleColor(.white, for: .normal)
+        btn.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
+        btn.setTitle(title, for: .normal)
+        btn.contentEdgeInsets = UIEdgeInsets(top: 6, left: 14, bottom: 6, right: 14)
+        btn.sizeToFit()
+        btn.layer.cornerRadius = btn.bounds.height * 0.5
+        btn.clipsToBounds = true
+        btn.addTarget(self, action: action, for: .touchUpInside)
+        return UIBarButtonItem(customView: btn)
+    }
+
+    @objc func selectAllBatch() {
+        guard let files = fileList?.files else { return }
+        for f in files where f.isAudioFile() {
+            if let id = f.identifier { selectedFiles[id] = f }
+        }
+        table?.reloadData()
+    }
+
+    @objc func deselectAllBatch() {
+        selectedFiles = [:]
+        table?.reloadData()
     }
     
     // MARK: searching
@@ -275,6 +438,29 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
         showShared = sender?.selectedSegmentIndex == 1
         
         getFiles()
+    }
+
+    public func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) {
+        updateDisplay()
+    }
+
+    public func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
+        searchBar.resignFirstResponder()
+    }
+
+    public func searchBarCancelButtonClicked(_ searchBar: UISearchBar) {
+        searchBar.text = ""
+        searchBar.setShowsCancelButton(false, animated: true)
+        searchBar.resignFirstResponder()
+        updateDisplay()
+    }
+
+    public func searchBarTextDidBeginEditing(_ searchBar: UISearchBar) {
+        searchBar.setShowsCancelButton(true, animated: true)
+    }
+
+    public func searchBarTextDidEndEditing(_ searchBar: UISearchBar) {
+        searchBar.setShowsCancelButton(false, animated: true)
     }
     
     @objc func up(_ sender: Any?) {
@@ -303,9 +489,7 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
     
     // MARK: table
     func file(for indexPath: IndexPath) -> GTLRDrive_File? {
-        guard let files = fileList?.files else {
-            return nil
-        }
+        let files = visibleFiles
         
         if indexPath.row >= files.count {
             return nil
@@ -315,7 +499,7 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
     }
     
     public func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        return fileList?.files?.count ?? 0
+        return visibleFiles.count
     }
     
     public func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
@@ -343,15 +527,45 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
             cell?.textLabel?.text = nil
             async?.image = nil
         }
-        
+
+        cell?.tintColor = UIColor(red: 0, green: 0.66, blue: 0.1, alpha: 1)
+
+        // Only audio files (and folders) are pickable — grey out everything else.
+        let isPickable = (file?.isFolder() == true) || (file?.isAudioFile() == true)
+        cell?.textLabel?.textColor = isPickable ? UIColor.label : UIColor.tertiaryLabel
+        cell?.selectionStyle = isPickable ? .default : .none
+        cell?.isUserInteractionEnabled = isPickable
+
+        if selectionMode, let id = file?.identifier, file?.isFolder() != true, file?.isAudioFile() == true {
+            cell?.accessoryType = selectedFiles[id] != nil ? .checkmark : .none
+        } else {
+            cell?.accessoryType = .none
+        }
+
         return cell!
     }
-    
+
     public func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         let file = self.file(for: indexPath)
+        if selectionMode {
+            tableView.deselectRow(at: indexPath, animated: false)
+            if file?.isFolder() == true {
+                // selection is keyed by file id, so it survives navigating between folders
+                openFolder(file)
+                return
+            }
+            guard let file, let id = file.identifier, file.isAudioFile() else { return }
+            if selectedFiles[id] != nil {
+                selectedFiles[id] = nil
+            } else {
+                selectedFiles[id] = file
+            }
+            tableView.reloadRows(at: [indexPath], with: .none)
+            return
+        }
         if file?.isFolder() == true {
             openFolder(file)
-        } else {
+        } else if file?.isAudioFile() == true {
             dismiss(animated: true) {
                 self.completion?(self.manager, file)
             }
