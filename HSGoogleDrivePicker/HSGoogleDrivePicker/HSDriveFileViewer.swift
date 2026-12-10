@@ -9,6 +9,7 @@
 
 
 import UIKit
+import GoogleSignIn
 import GoogleAPIClientForREST
 import AsyncImageView
 
@@ -29,6 +30,13 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
     /// this block instead of entering selection directly (use for paywall gating).
     @objc open var multiselectGateBlock: (() -> Void)?
     private var selectionMode = false
+    /// Video files are pickable too (see HSDrivePicker.allowsVideo).
+    var allowsVideo = false
+
+    private func isPickableFile(_ file: GTLRDrive_File?) -> Bool {
+        guard let file else { return false }
+        return file.isAudioFile() || (allowsVideo && file.isVideoFile())
+    }
     private var selectedFiles: [String: GTLRDrive_File] = [:]
     
     //* Initialise the viewer with your id & API secret *
@@ -43,7 +51,6 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
     private var searchBar: UISearchBar!
     private var fileList: GTLRDrive_FileList?
     
-    private var upItem: UIBarButtonItem?
     private var segmentedControlButtonItem: UIBarButtonItem!
     private var folderTrail: [String] = []
     private var showShared = false
@@ -175,7 +182,7 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
             getFiles()
         } else if shouldSignInOnAppear {
             shouldSignInOnAppear = false
-            _ = HSGoogleSignInBridge.shared.signIn(from: self) { [weak self] user, error in
+            let completeSignIn: (GIDGoogleUser?, Error?) -> Void = { [weak self] user, error in
                 guard let self else { return }
                 if user != nil && HSGoogleSignInBridge.hasDriveAccess {
                     self.getFiles()
@@ -189,6 +196,15 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
                     self.output?.text = error?.localizedDescription
                 }
                 self.updateRightButton()
+            }
+            // Restore the existing Drive session after app launch before presenting OAuth.
+            HSGoogleSignInBridge.shared.restoreIfPossible { [weak self] restoredUser in
+                guard let self, self.viewIfLoaded?.window != nil else { return }
+                if restoredUser != nil && HSGoogleSignInBridge.hasDriveAccess {
+                    completeSignIn(restoredUser, nil)
+                } else {
+                    _ = HSGoogleSignInBridge.shared.signIn(from: self, completion: completeSignIn)
+                }
             }
             return
         }
@@ -218,20 +234,30 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
     }
     
     func updateRightButton() {
+        let close = UIBarButtonItem(title: "Close", style: .plain, target: self, action: #selector(cancel(_:)))
+
         if selectionMode {
-            let load = UIBarButtonItem(title: "Load", style: .done, target: self, action: #selector(finishSelection))
+            let loadTitle = selectedFiles.isEmpty ? "Load" : "Load (\(selectedFiles.count))"
+            let load = UIBarButtonItem(title: loadTitle, style: .done, target: self, action: #selector(finishSelection))
             load.tintColor = .systemBlue
-            navigationItem.rightBarButtonItems = [load]
-            // no cancel-to-exit-multiselect
-            navigationItem.leftBarButtonItem = nil
+            navigationItem.rightBarButtonItems = [close, load]
+            navigationItem.leftBarButtonItem = folderTrail.count > 1
+                ? UIBarButtonItem(image: UIImage(systemName: "chevron.left"), style: .plain, target: self, action: #selector(up(_:)))
+                : UIBarButtonItem(title: manager.signOutLabel, style: .plain, target: self, action: #selector(signOut))
+            navigationItem.leftBarButtonItem?.accessibilityLabel = folderTrail.count > 1 ? "Back" : "Sign Out"
             return
         }
 
-        // Single-select: only sign-out on right. Multiselect entry lives on the
-        // app's "Import Multiple Files" green button, not in the picker nav bar.
-        let signOutButton = UIBarButtonItem(title: manager.signOutLabel, style: .plain, target: self, action: #selector(signOut))
-        navigationItem.rightBarButtonItems = [signOutButton]
-        navigationItem.leftBarButtonItem = UIBarButtonItem(barButtonSystemItem: .cancel, target: self, action: #selector(cancel(_:)))
+        navigationItem.rightBarButtonItems = [close]
+        if folderTrail.count > 1 {
+            let back = UIBarButtonItem(image: UIImage(systemName: "chevron.left"), style: .plain, target: self, action: #selector(up(_:)))
+            back.accessibilityLabel = "Back"
+            navigationItem.leftBarButtonItem = back
+        } else {
+            let signOutButton = UIBarButtonItem(title: manager.signOutLabel, style: .plain, target: self, action: #selector(signOut))
+            signOutButton.accessibilityLabel = "Sign Out"
+            navigationItem.leftBarButtonItem = signOutButton
+        }
     }
 
     @objc public func beginSelection() {
@@ -377,13 +403,7 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
    
         self.segmentedControlButtonItem = segmentedControlButtonItem
         
-        let doneItem = UIBarButtonItem(barButtonSystemItem: .cancel, target: self, action: #selector(cancel(_:)))
-        
-        upItem = UIBarButtonItem(title: "Up", style: .plain, target: self, action: #selector(up(_:)))
-        
-        
-        
-        navigationItem.setLeftBarButton(doneItem, animated: true)
+        updateRightButton()
     }
     
     func updateButtons() {
@@ -399,11 +419,7 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
             return
         }
 
-        if folderTrail.count > 1 && !showShared {
-            toolbar?.setItems([upItem, flex, segmentedControlButtonItem].compactMap { $0 }, animated: true)
-        } else {
-            toolbar?.setItems([flex, segmentedControlButtonItem], animated: true)
-        }
+        toolbar?.setItems([flex, segmentedControlButtonItem], animated: true)
     }
 
     private func makeBluePill(title: String, action: Selector) -> UIBarButtonItem {
@@ -422,15 +438,17 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
 
     @objc func selectAllBatch() {
         guard let files = fileList?.files else { return }
-        for f in files where f.isAudioFile() {
+        for f in files where isPickableFile(f) {
             if let id = f.identifier { selectedFiles[id] = f }
         }
         table?.reloadData()
+        updateRightButton()
     }
 
     @objc func deselectAllBatch() {
         selectedFiles = [:]
         table?.reloadData()
+        updateRightButton()
     }
     
     // MARK: searching
@@ -467,6 +485,7 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
         if folderTrail.count > 1 {
             folderTrail.removeLast()
             manager.folderId = folderTrail.last ?? "root"
+            updateRightButton()
             getFiles()
         }
     }
@@ -483,6 +502,7 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
         } else {
             folderTrail.append(folderId)
             manager.folderId = folderId
+            updateRightButton()
             getFiles()
         }
     }
@@ -531,12 +551,12 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
         cell?.tintColor = UIColor(red: 0, green: 0.66, blue: 0.1, alpha: 1)
 
         // Only audio files (and folders) are pickable — grey out everything else.
-        let isPickable = (file?.isFolder() == true) || (file?.isAudioFile() == true)
+        let isPickable = (file?.isFolder() == true) || isPickableFile(file)
         cell?.textLabel?.textColor = isPickable ? UIColor.label : UIColor.tertiaryLabel
         cell?.selectionStyle = isPickable ? .default : .none
         cell?.isUserInteractionEnabled = isPickable
 
-        if selectionMode, let id = file?.identifier, file?.isFolder() != true, file?.isAudioFile() == true {
+        if selectionMode, let id = file?.identifier, file?.isFolder() != true, isPickableFile(file) {
             cell?.accessoryType = selectedFiles[id] != nil ? .checkmark : .none
         } else {
             cell?.accessoryType = .none
@@ -554,18 +574,19 @@ open class HSDriveFileViewer: UIViewController, UITableViewDataSource, UITableVi
                 openFolder(file)
                 return
             }
-            guard let file, let id = file.identifier, file.isAudioFile() else { return }
+            guard let file, let id = file.identifier, isPickableFile(file) else { return }
             if selectedFiles[id] != nil {
                 selectedFiles[id] = nil
             } else {
                 selectedFiles[id] = file
             }
+            updateRightButton()
             tableView.reloadRows(at: [indexPath], with: .none)
             return
         }
         if file?.isFolder() == true {
             openFolder(file)
-        } else if file?.isAudioFile() == true {
+        } else if isPickableFile(file) {
             dismiss(animated: true) {
                 self.completion?(self.manager, file)
             }

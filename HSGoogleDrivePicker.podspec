@@ -2,7 +2,7 @@
 Pod::Spec.new do |s|
 
   s.name         = "HSGoogleDrivePicker"
-  s.version      = "3.1.2"
+  s.version      = "3.2"
   s.summary      = "A sane and simple file picker for Google Drive."
 
   s.homepage     = "https://github.com/ConfusedVorlon/HSGoogleDrivePicker"
@@ -17,6 +17,7 @@ Pod::Spec.new do |s|
 
   s.source       = { :git => "https://github.com/ConfusedVorlon/HSGoogleDrivePicker.git", :tag => s.version.to_s }
   s.source_files  = "HSGoogleDrivePicker/HSGoogleDrivePicker"
+  s.exclude_files = "HSGoogleDrivePicker/HSGoogleDrivePicker/GoogleDriveOnePickService.swift"
 
   s.requires_arc = true
   s.dependency 'AsyncImageView'

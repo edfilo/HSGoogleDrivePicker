@@ -7,6 +7,12 @@ import GoogleAPIClientForREST
 @objcMembers public class HSDrivePicker: UINavigationController {
     public private(set) var lastPickWasCancelled = false
 
+    /// Also let video files (mp4, mov, m4v) be picked, for a host that takes the sound from them.
+    public var allowsVideo: Bool {
+        get { viewer?.allowsVideo ?? false }
+        set { viewer?.allowsVideo = newValue }
+    }
+
     // MARK: – Public API
 
     /// Ask the picker to appear from the given view-controller.

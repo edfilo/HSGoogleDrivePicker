@@ -19,16 +19,20 @@ import GoogleAPIClientForREST
 @objcMembers                      // expose every method/property to Obj-C
 public final class HSGoogleSignInBridge: NSObject {
 
+    @objc public static let driveReadonlyScope = "https://www.googleapis.com/auth/drive.readonly"
+    @objc public static let driveFileScope = driveReadonlyScope
 
 
     @objc public static let shared = HSGoogleSignInBridge()
     /// - important: set this **once** in AppDelegate after `FirebaseApp.configure()`
     private(set) var configuration: GIDConfiguration!
+    private(set) var clientID: String?
 
     private override init() {}
 
     /// Call **once** during app launch.
     @objc public func configure(clientID: String) {
+        self.clientID = clientID
         configuration = GIDConfiguration(clientID: clientID)
     }
     
@@ -36,6 +40,15 @@ public final class HSGoogleSignInBridge: NSObject {
     // MARK: - GTLR/Fetcher authorizer helper
     @objc public static var authorizer: GTMFetcherAuthorizationProtocol? {
         return GIDSignIn.sharedInstance.currentUser?.fetcherAuthorizer;
+    }
+
+    @objc public static var hasDriveAccess: Bool {
+        guard let scopes = GIDSignIn.sharedInstance.currentUser?.grantedScopes else { return false }
+        return scopes.contains(driveFileScope)
+    }
+
+    @objc public static var currentProfileEmail: String? {
+        GIDSignIn.sharedInstance.currentUser?.profile?.email
     }
     
 
@@ -64,7 +77,7 @@ public final class HSGoogleSignInBridge: NSObject {
         GIDSignIn.sharedInstance.signIn(withPresenting: presentingVC) { result, error in
             if let user = result?.user, error == nil {
 
-                let driveScope = "https://www.googleapis.com/auth/drive.readonly"
+                let driveScope = Self.driveFileScope
 
                 if user.grantedScopes?.contains(driveScope) == true {
                     // scope already there

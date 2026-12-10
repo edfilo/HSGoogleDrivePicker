@@ -1,6 +1,101 @@
 import GoogleAPIClientForREST
+import GTMSessionFetcher
 
 private let kKeychainItemName = "Drive API"
+
+private final class HSDriveBearerAuthorizer: NSObject, GTMFetcherAuthorizationProtocol {
+    private var accessToken: String
+    private let refreshToken: String?
+    private let clientID: String?
+    private let tokenEndpoint = URL(string: "https://oauth2.googleapis.com/token")!
+    private var expiresAt: Date?
+    let userEmail: String? = nil
+    var canAuthorize: Bool { true }
+    var shouldAuthorizeAllRequests: Bool = false
+    weak var fetcherService: GTMSessionFetcherServiceProtocol?
+
+    init(accessToken: String, refreshToken: String? = nil, clientID: String? = nil, expiresAt: Date? = nil) {
+        self.accessToken = accessToken
+        self.refreshToken = refreshToken
+        self.clientID = clientID
+        self.expiresAt = expiresAt
+    }
+
+    func authorizeRequest(_ request: NSMutableURLRequest?, completionHandler handler: @escaping (Error?) -> Void) {
+        refreshIfNeeded { [weak self] error in
+            guard let self else {
+                handler(error)
+                return
+            }
+            request?.setValue("Bearer \(self.accessToken)", forHTTPHeaderField: "Authorization")
+            handler(error)
+        }
+    }
+
+    func authorizeRequest(_ request: NSMutableURLRequest?, delegate: Any, didFinish sel: Selector) {
+        request?.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        _ = (delegate as AnyObject).perform(sel, with: self, with: nil)
+    }
+
+    func stopAuthorization() {}
+    func stopAuthorization(for request: URLRequest) {}
+    func isAuthorizingRequest(_ request: URLRequest) -> Bool { false }
+    func isAuthorizedRequest(_ request: URLRequest) -> Bool {
+        request.value(forHTTPHeaderField: "Authorization") != nil
+    }
+    func primeForRefresh() -> Bool {
+        guard refreshToken != nil, clientID != nil else { return false }
+        expiresAt = .distantPast
+        return true
+    }
+
+    private func refreshIfNeeded(completion: @escaping (Error?) -> Void) {
+        if let expiresAt, expiresAt > Date() {
+            completion(nil)
+            return
+        }
+        guard let refreshToken, let clientID else {
+            completion(nil)
+            return
+        }
+
+        var request = URLRequest(url: tokenEndpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+
+        var body = URLComponents()
+        body.queryItems = [
+            URLQueryItem(name: "client_id", value: clientID),
+            URLQueryItem(name: "refresh_token", value: refreshToken),
+            URLQueryItem(name: "grant_type", value: "refresh_token")
+        ]
+        request.httpBody = body.percentEncodedQuery?.data(using: .utf8)
+
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            if let error {
+                completion(error)
+                return
+            }
+
+            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200...299).contains(statusCode),
+                  let data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let accessToken = json["access_token"] as? String,
+                  !accessToken.isEmpty else {
+                completion(nil)
+                return
+            }
+
+            self?.accessToken = accessToken
+            if let expiresIn = (json["expires_in"] as? NSNumber)?.doubleValue {
+                self?.expiresAt = Date().addingTimeInterval(max(0, expiresIn - 60))
+            }
+            print("[HSDriveManager] Refreshed cached Drive access token")
+            completion(nil)
+        }.resume()
+    }
+}
 
 
 /// Manage interaction with Drive
@@ -39,6 +134,14 @@ private let kKeychainItemName = "Drive API"
         
         //service?.authorizer = HSGIDSignInHandler.authoriser
         service?.authorizer = HSGoogleSignInBridge.authorizer
+    }
+
+    init(accessToken: String, refreshToken: String? = nil, clientID: String? = nil, expiresAt: Date? = nil) {
+        service = GTLRDriveService()
+        service?.authorizer = HSDriveBearerAuthorizer(accessToken: accessToken,
+                                                      refreshToken: refreshToken,
+                                                      clientID: clientID,
+                                                      expiresAt: expiresAt)
     }
     
     
@@ -104,6 +207,17 @@ private let kKeychainItemName = "Drive API"
         
         service?.executeQuery(query, completionHandler: handler)
         
+    }
+
+    @objc public func fetchFileMetadata(fileId: String,
+                                        completion: @escaping (_ file: GTLRDrive_File?, _ error: Error?) -> Void) {
+        let query = GTLRDriveQuery_FilesGet.query(withFileId: fileId)
+        query.fields = "id,kind,mimeType,name,size,iconLink,webContentLink"
+        query.supportsTeamDrives = true
+
+        service?.executeQuery(query) { _, object, error in
+            completion(object as? GTLRDrive_File, error)
+        }
     }
     
     // MARK: auth controller
